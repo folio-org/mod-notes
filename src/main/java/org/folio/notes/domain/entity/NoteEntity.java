@@ -68,6 +68,10 @@ public class NoteEntity extends AuditableEntity {
   @ManyToMany
   private Set<LinkEntity> links;
 
+  public boolean hasLink(LinkEntity link) {
+    return links != null && links.contains(link);
+  }
+
   public void addLink(LinkEntity link) {
     if (links == null) {
       links = new HashSet<>();

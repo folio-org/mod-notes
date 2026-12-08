@@ -38,6 +38,7 @@ import org.folio.notes.service.NotesService;
 import org.folio.notes.util.HtmlSanitizer;
 import org.folio.spring.data.OffsetRequest;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.auditing.AuditingHandler;
 import org.springframework.data.domain.Sort;
 import org.springframework.data.jpa.domain.Specification;
 import org.springframework.stereotype.Service;
@@ -78,6 +79,7 @@ public class NotesServiceImpl implements NotesService {
   private final NoteCollectionMapper noteCollectionMapper;
   private final HtmlSanitizer sanitizer;
   private final DomainEventPublisherService domainEventPublisherService;
+  private final AuditingHandler auditingHandler;
   @Value("${folio.notes.response.limit}")
   private Integer responseLimit;
 
@@ -208,15 +210,26 @@ public class NotesServiceImpl implements NotesService {
   }
 
   private void handleLinkStatusChange(LinkStatus linkStatusChange, LinkEntity linkEntity, NoteEntity noteEntity) {
-    if (linkStatusChange == LinkStatus.UNASSIGNED) {
-      noteEntity.deleteLink(linkEntity);
-    } else {
+    var assign = linkStatusChange == LinkStatus.ASSIGNED;
+    if (noteEntity.hasLink(linkEntity) == assign) {
+      log.debug("handleLinkStatusChange:: note id: {} already has link status {}, nothing to change",
+        noteEntity.getId(), linkStatusChange);
+      return;
+    }
+    var storedNote = notesMapper.toDto(noteEntity);
+    if (assign) {
       noteEntity.addLink(linkEntity);
+    } else {
+      noteEntity.deleteLink(linkEntity);
     }
     if (noteEntity.getLinks().isEmpty()) {
+      log.info("handleLinkStatusChange:: last link removed, thus delete note id: {}", noteEntity.getId());
       noteRepository.delete(noteEntity);
+      domainEventPublisherService.publishNoteDeletedEvent(storedNote);
     } else {
-      noteRepository.save(noteEntity);
+      auditingHandler.markModified(noteEntity);
+      var saved = noteRepository.save(noteEntity);
+      domainEventPublisherService.publishNoteUpdatedEvent(storedNote, notesMapper.toDto(saved));
     }
   }
 
