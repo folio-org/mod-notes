@@ -27,6 +27,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import jakarta.validation.ConstraintViolationException;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -1460,20 +1461,21 @@ class NotesControllerIT extends TestApiBase {
     }
 
     @Test
-    void shouldRecordWhoAssignedTheNote_whenNoteIsAssignedToAnotherRecord() throws Exception {
+    void shouldKeepNoteMetadataAndSendAssigningUserHeader_whenNoteIsAssignedToAnotherRecord() throws Exception {
       try (var consumer = TestKafkaConsumer.subscribe(NOTE_EVENT_TOPIC, kafkaProperties)) {
         var note = createNote(eventNote(orderLineLink));
 
         assignLinks(ASSIGNING_USER_ID, note.getId());
 
-        var event = noteEventsUntil(consumer, note.getId(), 2).getLast();
-        var oldMetadata = event.getOldEntity().getMetadata();
-        var newMetadata = event.getNewEntity().getMetadata();
-        assertEquals(USER_ID, oldMetadata.getUpdatedByUserId());
-        assertEquals(ASSIGNING_USER_ID, newMetadata.getUpdatedByUserId());
-        assertTrue(newMetadata.getUpdatedDate().isAfter(oldMetadata.getUpdatedDate()),
-          "new.updatedDate must be after old.updatedDate");
-        assertEquals(oldMetadata.getCreatedDate(), newMetadata.getCreatedDate());
+        var records = consumer.pollUntil(received -> countFor(received, note.getId()) >= 2);
+        var updateRecord = records.stream()
+          .filter(rec -> note.getId().toString().equals(rec.key()))
+          .toList().getLast();
+        var event = OBJECT_MAPPER.readValue(updateRecord.value(), NOTE_EVENT_CLASS);
+        assertEquals(DomainEventType.UPDATE, event.getType());
+        assertEquals(event.getOldEntity().getMetadata(), event.getNewEntity().getMetadata());
+        var userIdHeader = updateRecord.headers().lastHeader(XOkapiHeaders.USER_ID);
+        assertEquals(ASSIGNING_USER_ID.toString(), new String(userIdHeader.value(), StandardCharsets.UTF_8));
       }
     }
 

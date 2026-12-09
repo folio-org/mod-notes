@@ -38,7 +38,6 @@ import org.folio.notes.service.NotesService;
 import org.folio.notes.util.HtmlSanitizer;
 import org.folio.spring.data.OffsetRequest;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.data.auditing.AuditingHandler;
 import org.springframework.data.domain.Sort;
 import org.springframework.data.jpa.domain.Specification;
 import org.springframework.stereotype.Service;
@@ -79,7 +78,6 @@ public class NotesServiceImpl implements NotesService {
   private final NoteCollectionMapper noteCollectionMapper;
   private final HtmlSanitizer sanitizer;
   private final DomainEventPublisherService domainEventPublisherService;
-  private final AuditingHandler auditingHandler;
   @Value("${folio.notes.response.limit}")
   private Integer responseLimit;
 
@@ -227,7 +225,6 @@ public class NotesServiceImpl implements NotesService {
       noteRepository.delete(noteEntity);
       domainEventPublisherService.publishNoteDeletedEvent(storedNote);
     } else {
-      auditingHandler.markModified(noteEntity);
       var saved = noteRepository.save(noteEntity);
       domainEventPublisherService.publishNoteUpdatedEvent(storedNote, notesMapper.toDto(saved));
     }
