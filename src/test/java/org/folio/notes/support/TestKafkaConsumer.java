@@ -15,6 +15,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -117,6 +118,23 @@ public final class TestKafkaConsumer implements Closeable {
         holder.set(events);
       });
     return holder.get();
+  }
+
+  /**
+   * Collects records (up to one minute) until the collected list satisfies {@code done}, and returns all of them in
+   * arrival order. Use it to assert that nothing else arrived before a known later record.
+   *
+   * @param done the condition the collected records must meet
+   * @return every record received until {@code done} held
+   */
+  public List<ConsumerRecord<String, String>> pollUntil(Predicate<List<ConsumerRecord<String, String>>> done) {
+    List<ConsumerRecord<String, String>> collected = new ArrayList<>();
+    await().pollInterval(POLL_INTERVAL).atMost(DEFAULT_POLL_TIMEOUT)
+      .until(() -> {
+        records.drainTo(collected);
+        return done.test(collected);
+      });
+    return collected;
   }
 
   @Override

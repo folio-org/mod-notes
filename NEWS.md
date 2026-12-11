@@ -9,6 +9,7 @@
 ### Features
 * Add Kafka producer foundation and publish Note create domain events ([MODNOTES-295](https://folio-org.atlassian.net/browse/MODNOTES-295))
 * Publish Note update and delete domain events to Kafka ([MODNOTES-296](https://folio-org.atlassian.net/browse/MODNOTES-296))
+* Publish Note update and delete domain events when notes are assigned to or unassigned from records ([MODNOTES-304](https://folio-org.atlassian.net/browse/MODNOTES-304))
 * Allow saving "style" attribute in notes' content ([MODNOTES-301](https://folio-org.atlassian.net/browse/MODNOTES-301))
 
 ### Bug fixes

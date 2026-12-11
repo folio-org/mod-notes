@@ -208,15 +208,25 @@ public class NotesServiceImpl implements NotesService {
   }
 
   private void handleLinkStatusChange(LinkStatus linkStatusChange, LinkEntity linkEntity, NoteEntity noteEntity) {
-    if (linkStatusChange == LinkStatus.UNASSIGNED) {
-      noteEntity.deleteLink(linkEntity);
-    } else {
+    var assign = linkStatusChange == LinkStatus.ASSIGNED;
+    if (noteEntity.hasLink(linkEntity) == assign) {
+      log.debug("handleLinkStatusChange:: note id: {} already has link status {}, nothing to change",
+        noteEntity.getId(), linkStatusChange);
+      return;
+    }
+    var storedNote = notesMapper.toDto(noteEntity);
+    if (assign) {
       noteEntity.addLink(linkEntity);
+    } else {
+      noteEntity.deleteLink(linkEntity);
     }
     if (noteEntity.getLinks().isEmpty()) {
+      log.info("handleLinkStatusChange:: last link removed, thus delete note id: {}", noteEntity.getId());
       noteRepository.delete(noteEntity);
+      domainEventPublisherService.publishNoteDeletedEvent(storedNote);
     } else {
-      noteRepository.save(noteEntity);
+      var saved = noteRepository.save(noteEntity);
+      domainEventPublisherService.publishNoteUpdatedEvent(storedNote, notesMapper.toDto(saved));
     }
   }
 

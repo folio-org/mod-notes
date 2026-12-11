@@ -15,6 +15,7 @@ import static org.hamcrest.Matchers.not;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.params.provider.Arguments.arguments;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
@@ -26,13 +27,16 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import jakarta.validation.ConstraintViolationException;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
 import java.util.stream.Stream;
 import org.apache.http.HttpStatus;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.folio.notes.domain.dto.Link;
 import org.folio.notes.domain.dto.LinkStatus;
 import org.folio.notes.domain.dto.Note;
@@ -49,10 +53,12 @@ import org.folio.notes.exception.NoteNotFoundException;
 import org.folio.notes.support.TestApiBase;
 import org.folio.notes.support.TestKafkaConsumer;
 import org.folio.spring.cql.CqlQueryValidationException;
+import org.folio.spring.integration.XOkapiHeaders;
 import org.hamcrest.Matcher;
 import org.hamcrest.MatcherAssert;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -1164,6 +1170,47 @@ class NotesControllerIT extends TestApiBase {
   }
 
   @Test
+  void shouldRecordWhoUpdatedTheNote_whenContentIsChanged() throws Exception {
+    saveEventNoteType();
+    var editorId = randomUUID();
+    var created = createNote(new Note().title("A").content("Original").domain("orders")
+      .typeId(EVENT_NOTE_TYPE_ID).links(List.of(new Link().id(randomUUID().toString()).type(ORDER_LINE_TYPE))));
+
+    putNoteAs(editorId, created.content("Updated"));
+
+    assertUpdatedBy(editorId, pollNoteEvent(created.getId().toString(), DomainEventType.UPDATE));
+  }
+
+  @Test
+  void shouldRecordWhoUpdatedTheNote_whenOnlyLinksAreChanged() throws Exception {
+    saveEventNoteType();
+    var editorId = randomUUID();
+    var originalLink = new Link().id(randomUUID().toString()).type(ORDER_LINE_TYPE);
+    var created = createNote(new Note().title("A").content("Original").domain("orders")
+      .typeId(EVENT_NOTE_TYPE_ID).links(List.of(originalLink)));
+
+    putNoteAs(editorId, created.links(List.of(originalLink, new Link().id(PACKAGE_ID_1).type(PACKAGE_TYPE))));
+
+    assertUpdatedBy(editorId, pollNoteEvent(created.getId().toString(), DomainEventType.UPDATE));
+  }
+
+  private void putNoteAs(UUID userId, Note note) throws Exception {
+    var headers = okapiHeaders();
+    headers.set(XOkapiHeaders.USER_ID, userId.toString());
+    mockMvc.perform(put(NOTE_URL + "/" + note.getId()).headers(headers).content(asJsonString(note)))
+      .andExpect(status().isNoContent());
+  }
+
+  private void assertUpdatedBy(UUID editorId, DomainEvent<Note> event) {
+    var oldMetadata = event.getOldEntity().getMetadata();
+    var newMetadata = event.getNewEntity().getMetadata();
+    assertEquals(USER_ID, oldMetadata.getUpdatedByUserId());
+    assertEquals(editorId, newMetadata.getUpdatedByUserId(), "new.updatedByUserId must be the editor");
+    assertTrue(newMetadata.getUpdatedDate().isAfter(oldMetadata.getUpdatedDate()),
+      "new.updatedDate must be after old.updatedDate");
+  }
+
+  @Test
   @DisplayName("update detects an order-line link change between old and new snapshots")
   void updateNote_detectsOrderLineLinkChange() throws Exception {
     saveEventNoteType();
@@ -1382,6 +1429,148 @@ class NotesControllerIT extends TestApiBase {
 
   private <T> ResultMatcher exceptionMatch(Class<T> type) {
     return result -> MatcherAssert.assertThat(result.getResolvedException(), instanceOf(type));
+  }
+
+  @Nested
+  @DisplayName("PUT /note-links publishes note events")
+  class NoteLinkEvents {
+
+    private static final UUID ASSIGNING_USER_ID = UUID.randomUUID();
+
+    private final Link orderLineLink = new Link().id(randomUUID().toString()).type(ORDER_LINE_TYPE);
+    private final Link packageLink = new Link().id(PACKAGE_ID_1).type(PACKAGE_TYPE);
+
+    @BeforeEach
+    void saveNoteType() {
+      saveEventNoteType();
+    }
+
+    @Test
+    void shouldPublishUpdateWithOldAndNewLinks_whenNoteIsAssignedToAnotherRecord() throws Exception {
+      try (var consumer = TestKafkaConsumer.subscribe(NOTE_EVENT_TOPIC, kafkaProperties)) {
+        var note = createNote(eventNote(orderLineLink));
+
+        assignLinks(ASSIGNING_USER_ID, note.getId());
+
+        var event = noteEventsUntil(consumer, note.getId(), 2).getLast();
+        assertEquals(DomainEventType.UPDATE, event.getType());
+        assertEquals(note.getId(), event.getId());
+        assertEquals(List.of(orderLineLink), event.getOldEntity().getLinks());
+        assertEquals(Set.of(orderLineLink, packageLink), Set.copyOf(event.getNewEntity().getLinks()));
+      }
+    }
+
+    @Test
+    void shouldKeepNoteMetadataAndSendAssigningUserHeader_whenNoteIsAssignedToAnotherRecord() throws Exception {
+      try (var consumer = TestKafkaConsumer.subscribe(NOTE_EVENT_TOPIC, kafkaProperties)) {
+        var note = createNote(eventNote(orderLineLink));
+
+        assignLinks(ASSIGNING_USER_ID, note.getId());
+
+        var records = consumer.pollUntil(received -> countFor(received, note.getId()) >= 2);
+        var updateRecord = records.stream()
+          .filter(rec -> note.getId().toString().equals(rec.key()))
+          .toList().getLast();
+        var event = OBJECT_MAPPER.readValue(updateRecord.value(), NOTE_EVENT_CLASS);
+        assertEquals(DomainEventType.UPDATE, event.getType());
+        assertEquals(event.getOldEntity().getMetadata(), event.getNewEntity().getMetadata());
+        var userIdHeader = updateRecord.headers().lastHeader(XOkapiHeaders.USER_ID);
+        assertEquals(ASSIGNING_USER_ID.toString(), new String(userIdHeader.value(), StandardCharsets.UTF_8));
+      }
+    }
+
+    @Test
+    void shouldPublishUpdateWithoutTheLink_whenNoteKeepsOtherLinks() throws Exception {
+      try (var consumer = TestKafkaConsumer.subscribe(NOTE_EVENT_TOPIC, kafkaProperties)) {
+        var note = createNote(eventNote(orderLineLink, packageLink));
+
+        unassignLinks(note.getId());
+
+        var event = noteEventsUntil(consumer, note.getId(), 2).getLast();
+        assertEquals(DomainEventType.UPDATE, event.getType());
+        assertEquals(Set.of(orderLineLink, packageLink), Set.copyOf(event.getOldEntity().getLinks()));
+        assertEquals(List.of(orderLineLink), event.getNewEntity().getLinks());
+      }
+    }
+
+    @Test
+    void shouldPublishDeleteWithOldNote_whenLastLinkIsUnassigned() throws Exception {
+      try (var consumer = TestKafkaConsumer.subscribe(NOTE_EVENT_TOPIC, kafkaProperties)) {
+        var note = createNote(eventNote(packageLink));
+
+        unassignLinks(note.getId());
+
+        var events = noteEventsUntil(consumer, note.getId(), 2);
+        assertEquals(List.of(DomainEventType.CREATE, DomainEventType.DELETE), eventTypes(events));
+        var deleteEvent = events.getLast();
+        assertEquals(note.getId(), deleteEvent.getOldEntity().getId());
+        assertEquals(List.of(packageLink), deleteEvent.getOldEntity().getLinks());
+        assertNull(deleteEvent.getNewEntity());
+      }
+    }
+
+    @Test
+    void shouldPublishNothing_whenStatusChangesNothing() throws Exception {
+      try (var consumer = TestKafkaConsumer.subscribe(NOTE_EVENT_TOPIC, kafkaProperties)) {
+        var note = createNote(eventNote(orderLineLink));
+
+        unassignLinks(note.getId());
+        assignLinks(USER_ID, note.getId());
+        assignLinks(USER_ID, note.getId());
+        unassignLinks(note.getId());
+
+        var events = noteEventsUntil(consumer, note.getId(), 3);
+        assertEquals(List.of(DomainEventType.CREATE, DomainEventType.UPDATE, DomainEventType.UPDATE),
+          eventTypes(events));
+      }
+    }
+
+    @Test
+    void shouldPublishNothingForMissingNote_whenRequestHasUnknownNoteId() throws Exception {
+      try (var consumer = TestKafkaConsumer.subscribe(NOTE_EVENT_TOPIC, kafkaProperties)) {
+        var missingNoteId = randomUUID();
+        var note = createNote(eventNote(orderLineLink));
+
+        assignLinks(USER_ID, missingNoteId, note.getId());
+
+        var records = consumer.pollUntil(received -> countFor(received, note.getId()) == 2);
+        assertEquals(0, countFor(records, missingNoteId));
+      }
+    }
+
+    private Note eventNote(Link... links) {
+      return new Note().title("Renewal terms").content("Renewal details").domain("orders")
+        .typeId(EVENT_NOTE_TYPE_ID).links(List.of(links));
+    }
+
+    private void assignLinks(UUID userId, UUID... noteIds) throws Exception {
+      var headers = okapiHeaders();
+      headers.set(XOkapiHeaders.USER_ID, userId.toString());
+      mockMvc.perform(put(NOTE_LINKS_PATH).headers(headers)
+          .content(asJsonString(createNoteLinkUpdateCollection(LinkStatus.ASSIGNED, noteIds))))
+        .andExpect(status().isNoContent());
+    }
+
+    private void unassignLinks(UUID... noteIds) throws Exception {
+      mockMvc.perform(put(NOTE_LINKS_PATH).headers(okapiHeaders())
+          .content(asJsonString(createNoteLinkUpdateCollection(LinkStatus.UNASSIGNED, noteIds))))
+        .andExpect(status().isNoContent());
+    }
+
+    private List<DomainEvent<Note>> noteEventsUntil(TestKafkaConsumer consumer, UUID noteId, int count) {
+      return consumer.pollUntil(received -> countFor(received, noteId) >= count).stream()
+        .filter(event -> noteId.toString().equals(event.key()))
+        .map(event -> OBJECT_MAPPER.readValue(event.value(), NOTE_EVENT_CLASS))
+        .toList();
+    }
+
+    private long countFor(List<ConsumerRecord<String, String>> records, UUID noteId) {
+      return records.stream().filter(event -> noteId.toString().equals(event.key())).count();
+    }
+
+    private List<DomainEventType> eventTypes(List<DomainEvent<Note>> events) {
+      return events.stream().map(DomainEvent::getType).toList();
+    }
   }
 }
 
