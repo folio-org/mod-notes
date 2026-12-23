@@ -1,5 +1,5 @@
 {
-  "description": "mod-notes configuration template. Default values are calibrated against a reference bugfest environment (tebfcon-mod-notes revision 18, image 8.0.1; 3 standalone tenants and 11 consortia tenants); see ADR-0013 (Module configuration management). mod-notes is a Spring Boot module: it keeps notes and note types in PostgreSQL and publishes note events to Kafka. Resource values and JVM limits must be adjusted to the target host capacity.",
+  "description": "mod-notes configuration template. Default values are calibrated against a reference bugfest environment; see ADR-0013 (Module configuration management). mod-notes is a Spring Boot module: it keeps notes and note types in PostgreSQL and publishes note events to Kafka. Resource values and JVM limits must be adjusted to the target host capacity.",
   "moduleDefaults": {
     "resources": [
       {
